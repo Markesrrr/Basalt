@@ -2787,12 +2787,15 @@ function renderProfileView(): void {
   if (!config.discord_rpc) {
     rpcBadge.textContent = tr(lang, "discord.statusDisabled");
     rpcBadge.dataset.state = "disabled";
+    rpcBadge.title = "";
   } else if (rpc?.connected) {
     rpcBadge.textContent = tr(lang, "discord.statusConnected");
     rpcBadge.dataset.state = "connected";
+    rpcBadge.title = rpc.pipe_name || "discord-ipc-0";
   } else {
     rpcBadge.textContent = tr(lang, "discord.statusStandby");
     rpcBadge.dataset.state = "standby";
+    rpcBadge.title = "";
   }
 
   byId<HTMLSpanElement>("skin-resolved-badge").textContent = tr(
@@ -5849,6 +5852,16 @@ async function init(): Promise<void> {
   initMinecraftSounds();
   setActiveView(readInitialViewFromHash(), false);
 
+  await ipc.onLaunchLog((payload) => {
+    appendLogLine(payload.line, payload.is_err);
+  });
+
+  await ipc.onDiscordStatus((rpcStatus) => {
+    if (!state) return;
+    state.discord_rpc_status = rpcStatus;
+    renderProfileView();
+  });
+
   try {
     state = await ipc.getBootstrapState();
     renderAll();
@@ -5878,16 +5891,6 @@ async function init(): Promise<void> {
     document.documentElement.classList.remove("is-hydrating");
     syncNavIndicator();
   }
-
-  await ipc.onLaunchLog((payload) => {
-    appendLogLine(payload.line, payload.is_err);
-  });
-
-  await ipc.onDiscordStatus((rpcStatus) => {
-    if (!state) return;
-    state.discord_rpc_status = rpcStatus;
-    renderProfileView();
-  });
 
   await ipc.onSessionEnded((payload) => {
     if (!state) return;

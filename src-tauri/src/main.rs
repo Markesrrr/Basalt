@@ -22,7 +22,7 @@ use basalt::config::{
 use basalt::crash_doctor::{CrashDiagnosis, diagnose_crash};
 use basalt::discord_rpc::{
     BASALT_GITHUB_URL, DiscordRpcStatus, queue_discord_activity_update,
-    set_discord_status_listener, shutdown_discord_rpc,
+    set_discord_status_listener, shutdown_discord_rpc, sync_discord_activity_blocking,
 };
 use basalt::hardware::HardwareProfile;
 use basalt::loaders::{
@@ -868,6 +868,11 @@ fn save_profile_settings(
         .config
         .lock()
         .map_err(|_| "Failed to unlock configuration".to_string())?;
+    let rpc_identity_changed = config.username != username
+        || input
+            .mc_version
+            .as_deref()
+            .is_some_and(|v| normalize_mc_version(v) != config.mc_version);
     config.username = username;
     config.theme = input.theme;
     config.ui_accent = input.ui_accent;
@@ -890,20 +895,22 @@ fn save_profile_settings(
     let snapshot = config.clone();
     drop(config);
 
-    let details = format!(
-        "Minecraft {} ({})",
-        snapshot.mc_version,
-        loader_display_name(snapshot.mod_loader)
-    );
-    let state_label = format!("Basalt Launcher · {}", snapshot.username);
-    spawn_discord_sync(
-        Arc::clone(&state.discord),
-        snapshot.discord_rpc,
-        snapshot.mc_version.clone(),
-        details,
-        state_label,
-        state.started_epoch_secs,
-    );
+    if rpc_identity_changed {
+        let details = format!(
+            "Minecraft {} ({})",
+            snapshot.mc_version,
+            loader_display_name(snapshot.mod_loader)
+        );
+        let state_label = format!("Basalt Launcher · {}", snapshot.username);
+        spawn_discord_sync(
+            Arc::clone(&state.discord),
+            snapshot.discord_rpc,
+            snapshot.mc_version.clone(),
+            details,
+            state_label,
+            state.started_epoch_secs,
+        );
+    }
     Ok(snapshot)
 }
 
@@ -1337,22 +1344,27 @@ fn open_library_folder(
 }
 
 #[tauri::command]
-fn save_turbo_settings(
-    state: tauri::State<AppState>,
+async fn save_turbo_settings(
+    state: tauri::State<'_, AppState>,
     input: TurboSettingsInput,
 ) -> Result<TurboSettingsDto, String> {
-    let config_snapshot = {
+    let (config_snapshot, should_sync_blocking) = {
         let mut config = state
             .config
             .lock()
             .map_err(|_| "Failed to unlock configuration".to_string())?;
+        let rpc_changed = config.discord_rpc != input.discord_rpc;
         config.discord_rpc = input.discord_rpc;
         config.download_threads = input.download_threads;
         config.network_boost = input.network_boost;
         config.process_boost = input.process_boost;
         config.sanitize();
         config.save(&state.paths.config_file)?;
-        config.clone()
+        let already_connected = state.discord.lock().is_ok_and(|d| d.connected);
+        (
+            config.clone(),
+            rpc_changed || (config.discord_rpc && !already_connected),
+        )
     };
     let details = format!(
         "Minecraft {} ({})",
@@ -1360,19 +1372,31 @@ fn save_turbo_settings(
         loader_display_name(config_snapshot.mod_loader)
     );
     let state_label = format!("Basalt Launcher · {}", config_snapshot.username);
-    spawn_discord_sync(
-        Arc::clone(&state.discord),
-        config_snapshot.discord_rpc,
-        config_snapshot.mc_version.clone(),
-        details,
-        state_label,
-        state.started_epoch_secs,
-    );
-    let discord_rpc_status = state
-        .discord
-        .lock()
-        .map(|d| d.clone())
-        .unwrap_or_default();
+    let discord_arc = Arc::clone(&state.discord);
+    let enabled = config_snapshot.discord_rpc;
+    let mc_version = config_snapshot.mc_version.clone();
+    let started_epoch_secs = state.started_epoch_secs;
+
+    let discord_rpc_status = if should_sync_blocking {
+        tauri::async_runtime::spawn_blocking(move || {
+            sync_discord_activity_blocking(
+                discord_arc,
+                enabled,
+                mc_version,
+                details,
+                state_label,
+                started_epoch_secs,
+            )
+        })
+        .await
+        .map_err(|e| format!("Discord RPC worker failed: {e}"))?
+    } else {
+        state
+            .discord
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    };
     Ok(TurboSettingsDto {
         config: config_snapshot,
         discord_rpc_status,
